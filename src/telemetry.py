@@ -1,6 +1,9 @@
 """Telemetry bootstrap. Import this module first: when telemetry is on it patches grpc before the server is built.
 
 Contract (same as the Go services, OBS-01/02/04):
+- OTEL_LOGS_EXPORTER=none (trimmed, any case) keeps the logs on stdout only; traces, metrics and profiles are not
+  affected. In the cluster the logs are collected from stdout, and pushing them too would store every line twice.
+  Unset, empty or otlp pushes as before; any other value is reported in the startup line and treated as pushing.
 - Traces, metrics and logs are exported over OTLP/gRPC only when OTEL_EXPORTER_OTLP_ENDPOINT is a valid absolute
   http(s) URL. An empty or malformed value means off (never a crash). OTEL_SDK_DISABLED=true (trimmed, any case)
   forces everything off, profiling included. With telemetry off nothing is exported and the metric instruments below
@@ -24,6 +27,7 @@ from urllib.parse import urlparse
 
 from opentelemetry import metrics
 
+from logsetup import SERVICE_LOGGER
 from runtime_metrics import register_build_info, register_runtime_metrics
 
 # ---------------------------------------------------------------------------
@@ -89,6 +93,23 @@ def otlp_endpoint(env: Mapping[str, str]) -> str | None:
     return endpoint if _valid_http_url(endpoint) else None
 
 
+def logs_exporters(env: Mapping[str, str]) -> list[str]:
+    """The names in OTEL_LOGS_EXPORTER (comma separated, lower case, trimmed)."""
+    return [name for name in (part.strip().lower() for part in env.get("OTEL_LOGS_EXPORTER", "").split(",")) if name]
+
+
+def logs_pushed(env: Mapping[str, str]) -> bool:
+    """False with OTEL_LOGS_EXPORTER=none: log records are then not pushed over OTLP."""
+    return "none" not in logs_exporters(env)
+
+
+def logs_exporter_unsupported(env: Mapping[str, str]) -> str:
+    """The OTEL_LOGS_EXPORTER value when it names something other than none or otlp (it pushes), else ''."""
+    if any(name not in ("none", "otlp") for name in logs_exporters(env)):
+        return env.get("OTEL_LOGS_EXPORTER", "").strip()
+    return ""
+
+
 def pyroscope_address(env: Mapping[str, str]) -> str | None:
     """Pyroscope server address or None when profiling is off."""
     addr = env.get("PYROSCOPE_ADDR", "").strip()
@@ -105,6 +126,7 @@ _ENVIRONMENT = deployment_environment(os.environ)
 OTLP_ENDPOINT = otlp_endpoint(os.environ)
 PYROSCOPE_ADDR = pyroscope_address(os.environ)
 TELEMETRY_ENABLED = OTLP_ENDPOINT is not None
+LOGS_PUSHED = TELEMETRY_ENABLED and logs_pushed(os.environ)
 PROFILING_ENABLED = PYROSCOPE_ADDR is not None
 
 _providers = []  # SDK providers to flush on shutdown
@@ -113,13 +135,9 @@ _providers = []  # SDK providers to flush on shutdown
 def _setup_otel(endpoint: str) -> None:
     # Imported lazily so a service with telemetry off never loads the SDK or the exporters.
     from opentelemetry import trace
-    from opentelemetry._logs import set_logger_provider
-    from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
     from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import OTLPMetricExporter
     from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
     from opentelemetry.instrumentation.grpc import GrpcInstrumentorClient, GrpcInstrumentorServer
-    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
-    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
     from opentelemetry.sdk.metrics import MeterProvider
     from opentelemetry.sdk.metrics._internal.aggregation import ExplicitBucketHistogramAggregation
     from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
@@ -158,20 +176,30 @@ def _setup_otel(endpoint: str) -> None:
     )
     metrics.set_meter_provider(meter_provider)
 
-    # Logs (OTLP gRPC → Alloy → Loki). The service logger keeps writing JSON to stdout;
-    # this handler additionally ships records (with trace/span ids) over OTLP.
-    logger_provider = LoggerProvider(resource=resource, shutdown_on_exit=False)
-    logger_provider.add_log_record_processor(
-        BatchLogRecordProcessor(OTLPLogExporter(endpoint=endpoint, insecure=insecure))
-    )
-    set_logger_provider(logger_provider)
-    logging.getLogger(_SERVICE_NAME).addHandler(LoggingHandler(level=logging.INFO, logger_provider=logger_provider))
+    providers_for_logs = [_setup_log_push(endpoint, insecure, resource)] if logs_pushed(os.environ) else []
 
     # gRPC auto-instrumentation (patches grpc before the server and the catalog channel are built)
     GrpcInstrumentorServer().instrument()
     GrpcInstrumentorClient().instrument()
 
-    _providers.extend([tracer_provider, meter_provider, logger_provider])
+    _providers.extend([tracer_provider, meter_provider, *providers_for_logs])
+
+
+def _setup_log_push(endpoint: str, insecure: bool, resource):
+    """Logs (OTLP gRPC → Alloy → Loki). The service logger keeps writing JSON to stdout; this handler additionally
+    ships its records (with trace/span ids) over OTLP. Returns the provider, to be flushed at shutdown."""
+    from opentelemetry._logs import set_logger_provider
+    from opentelemetry.exporter.otlp.proto.grpc._log_exporter import OTLPLogExporter
+    from opentelemetry.sdk._logs import LoggerProvider, LoggingHandler
+    from opentelemetry.sdk._logs.export import BatchLogRecordProcessor
+
+    logger_provider = LoggerProvider(resource=resource, shutdown_on_exit=False)
+    logger_provider.add_log_record_processor(
+        BatchLogRecordProcessor(OTLPLogExporter(endpoint=endpoint, insecure=insecure))
+    )
+    set_logger_provider(logger_provider)
+    logging.getLogger(SERVICE_LOGGER).addHandler(LoggingHandler(level=logging.INFO, logger_provider=logger_provider))
+    return logger_provider
 
 
 def _setup_pyroscope(address: str) -> None:
@@ -194,6 +222,13 @@ if PROFILING_ENABLED:
 def describe() -> str:
     """One line for the startup log."""
     tel = f"telemetry on (OTLP {OTLP_ENDPOINT})" if TELEMETRY_ENABLED else "telemetry off"
+    if TELEMETRY_ENABLED and not LOGS_PUSHED:
+        tel = f"telemetry on (OTLP {OTLP_ENDPOINT}, logs on stdout only)"
+    elif TELEMETRY_ENABLED and logs_exporter_unsupported(os.environ):
+        tel = (
+            f"telemetry on (OTLP {OTLP_ENDPOINT}, OTEL_LOGS_EXPORTER={logs_exporter_unsupported(os.environ)}"
+            " is not supported, none or otlp: logs are pushed)"
+        )
     prof = f"profiling on (Pyroscope {PYROSCOPE_ADDR})" if PROFILING_ENABLED else "profiling off"
     return f"{tel}, {prof}"
 
