@@ -158,7 +158,6 @@ class Collector:
 def run_until_ready_then_stop(app_dir, ready, **env):  # noqa: F811
     """Start the real server, call its health check, wait for `ready()`, SIGTERM it; returns (code, stdout, stderr)."""
     import grpc
-    from grpc_health.v1 import health_pb2, health_pb2_grpc
 
     port = _free_port()
     proc = subprocess.Popen(
@@ -172,7 +171,11 @@ def run_until_ready_then_stop(app_dir, ready, **env):  # noqa: F811
     try:
         with grpc.insecure_channel(f"127.0.0.1:{port}") as channel:
             grpc.channel_ready_future(channel).result(timeout=60)
-            health_pb2_grpc.HealthStub(channel).Check(health_pb2.HealthCheckRequest(), timeout=10)
+            # the health check by its method name: test_server.py replaces the generated health stubs in sys.modules
+            check = channel.unary_unary(
+                "/grpc.health.v1.Health/Check", request_serializer=lambda _: b"", response_deserializer=lambda b: b
+            )
+            assert check(None, timeout=10)  # a SERVING response is not empty
         deadline, pause = time.monotonic() + 60, threading.Event()
         while not ready():
             assert time.monotonic() < deadline, "timed out"
