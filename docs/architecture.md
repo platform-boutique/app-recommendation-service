@@ -39,9 +39,9 @@ The ranking is deterministic and `user_id` plays no part. The details (cache, ed
 |---|---|
 | `src/server.py` | gRPC server (`RecommendationService` and `Health` on one port), reflection, the random fallback, SIGTERM handling |
 | `src/ranking.py` | resolve, candidates (60 s cache on a monotonic clock), rank |
-| `src/telemetry.py`, `logsetup.py`, `runtime_metrics.py` | telemetry contract, JSON logs with trace ids, Python runtime metrics |
+| `src/telemetry.py`, `logsetup.py`, `runtime_metrics.py` | telemetry contract and the log push switch, JSON logs with trace ids and `stack` (also for library lines), Python runtime metrics |
 | `proto/` | `recommendation.proto` (with the client definition of the catalog calls it makes) and `health.proto`; the stubs are generated in the Docker build |
 
 ## Decisions
 
-[ADR 1](adr/0001-rank-by-category-rating-with-random-fallback.md).
+[ADR 1](adr/0001-rank-by-category-rating-with-random-fallback.md). Where the logs are read and why the OTLP log push can be switched off: [ADR 2](adr/0002-logs-from-stdout.md).

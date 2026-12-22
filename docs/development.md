@@ -18,6 +18,8 @@ Requirements: Python 3.12 (what the image runs) or 3.13 (`.python-version`), [uv
 | Docs | `mkdocs build --strict` (mkdocs 1.6.1 + mkdocs-techdocs-core 1.7.1, Python 3.12 venv) and the link check `python3 -I tools/check-md-links.py .` from `platform-demo-workflows` (relative links in `README.md` and `docs/`) | run, both passed (12 relative links, 0 broken) |
 | Whole shop | `local/up.sh`, `local/smoke.sh` (the local compose stack of the workspace, not part of this repository) | run with this image: `SMOKE PASSED` three times in a row (87 steps each); the product pages of the first four products show the recommendations section with 4 products |
 
+**Run again on 2026-12-22 for the log changes:** `ruff format --check .` and `ruff check .` passed (ruff 0.15.9); `pytest --cov=src` 161 passed (coverage 76 %: `logsetup.py` 91 %, `server.py` 67 %, `telemetry.py` 53 %); `bandit -r src/ -c pyproject.toml` no issues; `pip-audit -r requirements.txt` no known vulnerabilities; `mkdocs build --strict` and the link check passed (13 relative links, 0 broken); `trivy image --severity CRITICAL,HIGH` on the new image: exit 0 (a local copy of the vulnerability database). With the image, a Loki and an Alloy container (the OTLP logs go to Loki, traces and metrics are only counted) and a fake catalog: the same traffic gave 9 log records in Loki without the setting and 0 with `OTEL_LOGS_EXPORTER=none`, while the traces and metrics still arrived. `local/check-logs.py` on the container (startup, traffic, 45 s without a collector, an uncaught exception in a thread and in the main thread, a taken port): every rule passes; the same scenarios on `main` failed the `json` rule with the exporters' retry lines (12 lines on stderr) and the `E... add_port.cc` line. Not run: a node-level collector, the whole-shop smoke test.
+
 ## Running locally
 
 Requirements: Python 3.12 (what the image runs; `uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt -r requirements-dev.txt`) or 3.13 (`.python-version`, what the lock was compiled for), Docker, a running `product-catalog-service` (or any gRPC stub on the configured address), [`grpcurl`](https://github.com/fullstorydev/grpcurl).
@@ -61,7 +63,7 @@ grpcurl -plaintext -proto proto/health.proto localhost:8080 grpc.health.v1.Healt
 │   ├── server.py        # gRPC server (10-thread pool), RecommendationService + Health servicers, catalog client stub, random fallback, JSON logs, SIGTERM
 │   ├── ranking.py       # category/rating ranking, 60 s monotonic-clock cache of the catalog category lists
 │   ├── telemetry.py     # telemetry contract, resource attributes, OTel traces/metrics/logs (server + client instrumentation), Pyroscope, bounded shutdown
-│   ├── logsetup.py      # JSON log formatter (shared field set, trace ids), LOG_LEVEL, JSON excepthooks
+│   ├── logsetup.py      # JSON log formatter (shared field set, trace ids, `stack`), LOG_LEVEL, root handler for library lines with a repeat filter, JSON excepthooks
 │   ├── generated/       # protoc output (git: only __init__.py; real stubs are built in Docker)
 │   └── __init__.py
 ├── proto/               # recommendation.proto, health.proto
