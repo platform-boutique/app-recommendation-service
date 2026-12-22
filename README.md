@@ -51,6 +51,7 @@ Edge cases: a category with no other product than the viewed one yields an empty
 | `PORT` | No | `8080` | gRPC listen port |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | No | unset (telemetry off) | OTLP/**gRPC** endpoint for **traces, metrics and logs**: an absolute `http(s)://host:port` URL, e.g. `http://alloy.monitoring.svc.cluster.local:4317`. Telemetry is on only when this is a valid URL; empty or malformed means off (never a crash). The old `COLLECTOR_SERVICE_ADDR` and `ENABLE_TRACING` are no longer read |
 | `OTEL_SDK_DISABLED` | No | — | `true` (trimmed, any case) forces everything off: telemetry and profiling, even with an endpoint set |
+| `OTEL_LOGS_EXPORTER` | No | unset (logs pushed when telemetry is on) | `none` (any case) stops the OTLP **log** push; logs stay on stdout, traces, metrics and profiles are unchanged. Set it where a node agent collects stdout, so that no line is sent twice. `otlp` or empty pushes as before; any other value is named in the `telemetry` field of the `starting` line and the logs are pushed |
 | `OTEL_METRIC_EXPORT_INTERVAL` | No | `15000` | Milliseconds between metric pushes |
 | `OTEL_EXPORTER_OTLP_PROTOCOL` | No | `grpc` (fixed) | Not read: the exporters are the OTLP/gRPC ones, built in code (`http/protobuf` is not supported). Listed because the standard names it |
 | `OTEL_RESOURCE_ATTRIBUTES` | No | — | Extra resource attributes (`key=value,key=value`), read by the OpenTelemetry SDK and added to every signal. The service's own attributes (`service.name`, `service.version`, `service.namespace`, `deployment.environment`, `service.instance.id`) win over the same keys here (checked 2026-11-22) |
@@ -67,9 +68,9 @@ Notes:
 
 - The catalog channel is created with `grpc.insecure_channel`, which connects lazily — the service starts fine even if the catalog is down; individual RPCs then fail and the service answers from the random fallback. Every catalog call, the random fallback included, has the deadline `CATALOG_TIMEOUT_SECONDS` (default 2 s).
 - Telemetry is **pushed**, not scraped: traces, metrics and logs share one OTLP/gRPC endpoint (Alloy); profiles go to Pyroscope (via Alloy). `service.instance.id` is the pod hostname, so replicas stay distinct in Mimir.
-- The former Prometheus endpoint (`METRICS_PORT`) no longer exists. Logs go to stdout as JSON lines and, with telemetry on, are additionally exported over OTLP with trace ids.
+- The former Prometheus endpoint (`METRICS_PORT`) no longer exists. Logs go to stdout as JSON lines and, with telemetry on, are additionally exported over OTLP with trace ids, unless `OTEL_LOGS_EXPORTER=none`. Everything that goes through Python's `logging` is one JSON line on stdout: the service's own logger, warnings and errors of libraries (the exporters' retry messages, rate limited to one per minute per text; debug and info of libraries are dropped), `warnings.warn`, uncaught exceptions (also in threads) and unraisable exceptions. A traceback is the string `stack` inside the object (the last 8000 characters), the one-line summary stays in `error`.
 - With every telemetry variable unset the service starts with telemetry and profiling off: the OTel SDK and exporters are not even imported, the RPC metric instruments are API no-ops, and the startup lines are `Connecting to productcatalog at …` and `{"message":"starting", ... "telemetry":"telemetry off, profiling off"}` (the lifecycle test runs the real server and checks them; not re-checked in the image).
-- With an endpoint set but no reachable collector, the exporters log retry errors to stderr and the service keeps serving.
+- With an endpoint set but no reachable collector, the exporters' retry errors are JSON lines on stdout (warnings, at most one per minute per text) and the service keeps serving.
 
 ## Container image
 
@@ -82,6 +83,7 @@ Multi-stage [`Dockerfile`](Dockerfile):
 
 - **Entrypoint:** `python src/server.py` (working dir `/app`).
 - **User:** numeric `USER 10001:10001` (`appuser`/`appgroup`, created with these fixed ids; `id` in the container prints `uid=10001(appuser) gid=10001(appgroup)`). Build args `SERVICE_VERSION` (default `dev`) and `SERVICE_COMMIT` (default `unknown`) set the OCI labels `version`/`revision` (plus `source`, `licenses=Apache-2.0`) and the ENV of the same names.
+- **Environment:** `GRPC_VERBOSITY=NONE` keeps gRPC's C core text lines off stderr (see Observability); `PYTHONUNBUFFERED=1`; `SERVICE_VERSION` and `SERVICE_COMMIT` from the build args.
 - **EXPOSE:** `8080` only.
 - **Docker `HEALTHCHECK`:** exec form (no shell): Python `grpc.channel_ready_future` against `localhost:$PORT`, 8080 when `PORT` is unset or empty.
 - **Image size:** 179 MB uncompressed (`docker images`, local build on 2026-11-22; the earlier ~41 MB figure was not re-measured and is probably the compressed registry size).
@@ -117,6 +119,8 @@ livenessProbe:
 ```
 
 **Graceful shutdown:** `SIGTERM` (and `SIGINT`) is handled even as PID 1: the server stops accepting new RPCs, gives in-flight ones up to 2 s (`server.stop(2)`), flushes telemetry when it is on (bounded at 2 s, also when the collector is unreachable) and exits `0`. The worst case (4 s) fits the chart's `terminationGracePeriodSeconds: 5`. Measured: `docker stop` on the idle container returned in 0.29 s with exit code 0; running from source against a stub OTLP receiver, the final traces, metrics and logs batches arrived after `SIGTERM` and the process exited 0 (a test covers the unreachable-collector bound).
+
+**Drain against the longest request:** the drain is 2 s (unchanged). The caller, the frontend, gives a recommendation call 3 s and ignores the answer after that, so a call the drain cuts off was nearly lost anyway; with a catalog that hangs, one call can run much longer (up to 2 s per catalog call, several in a row), and no drain would cover that. The chart's `terminationGracePeriodSeconds: 5` fits (2 s drain + 2 s flush) only while `preStopSleepSeconds` is 0. With the chart default preStop of 5 s the grace period must be at least 5 + 2 + 2 = 9 s: set `terminationGracePeriodSeconds: 15` (preStop + drain + flush + margin, proposal P1-10) before the preStop sleep is switched back on. The helm values are not part of this repository.
 
 **Security context**
 
@@ -154,10 +158,12 @@ and was verified in the earlier local phase on a 3-node kind cluster (since dele
 |---|---|---|
 | **Traces** | OpenTelemetry SDK, `GrpcInstrumentorServer` and `GrpcInstrumentorClient` (so the catalog call is a child span), OTLP/gRPC exporter (`BatchSpanProcessor`); only when telemetry is on | Alloy `:4317` → Tempo |
 | **Metrics** | Hand-rolled RPC instruments, `PeriodicExportingMetricReader` over OTLP/gRPC every 15 s (replaces the Prometheus reader) | Alloy → Mimir |
-| **Logs** | Python `logging` with an own stdlib JSON formatter (`src/logsetup.py`) to stdout (always) **and** an OTel `LoggingHandler` (OTLP/gRPC, with trace ids; only when telemetry is on) | Alloy → Loki |
+| **Logs** | Python `logging` with an own stdlib JSON formatter (`src/logsetup.py`) to stdout (always; also the warnings and errors of libraries and the process, through a JSON handler on the root logger; a traceback is the `stack` string of the same object) **and** an OTel `LoggingHandler` on the service logger only (OTLP/gRPC, with trace ids; only when telemetry is on and `OTEL_LOGS_EXPORTER` is not `none`) | Alloy → Loki |
 | **Profiles** | `pyroscope-io`, tags `service_name`, `version`, `environment`; only when `PYROSCOPE_ADDR` is a valid URL | Alloy `:4040` → Pyroscope |
 
 Metric names: `rpc_server_duration_seconds_{bucket,count,sum}` (buckets 1 ms … 10 s; the unit `s` yields `_seconds`), `rpc_server_requests_total`, `rpc_server_active_requests` (labels `rpc_system`, `rpc_service`, `rpc_method`, `rpc_grpc_status_code`). `build_info{service,version,commit}` is always 1 (version and commit from `SERVICE_VERSION` / `SERVICE_COMMIT`, `dev` / `unknown` when unset). Runtime metrics (standard library only): `python_process_resident_memory_bytes`, `python_process_cpu_seconds_total`, `python_process_uptime_seconds`, `python_process_open_fds`, `python_threads`, `python_gc_collections_total{generation}`, `python_gc_objects_collected_total{generation}`. Each stdout line is one valid JSON object (quotes and newlines, e.g. in gRPC error texts, are escaped; a test asserts this) with `timestamp` (RFC3339 UTC, milliseconds, e.g. `2026-11-13T10:00:00.123Z`), `severity` (`debug`, `info`, `warning`, `error`), `message`, `service`, `version`, `trace_id` and `span_id` (hex, only while a span is active, never empty or zero) and `error` (string, on errors). The former keys `name` and the epoch-float `timestamp` are gone. There is no `request_id` (this service has none). `LOG_LEVEL` sets the level. The `user_id` of a request is not logged (the frontend sends an account id or a session id there). Uncaught exceptions, also at import time or in a thread (e.g. `PRODUCT_CATALOG_SERVICE_ADDR` unset), are one JSON line (`message: "uncaught exception"`, `error`) and exit code 1, no traceback on stdout.
+
+**What the code cannot make JSON.** gRPC's C core writes its own text lines to stderr (for example `E1204 ... add_port.cc:83] Failed to add port to server` when the port is taken). The image sets `GRPC_VERBOSITY=NONE`, so they are gone and the same failure is only the JSON line (`RuntimeError: Failed to bind to address ...`, with its traceback in `stack`). The error text still says "set GRPC_VERBOSITY=debug to see detailed error message": set that variable on a container to get the C core's lines back when debugging. Outside the image (`python src/server.py` on a workstation) the variable is not set and the lines stay. A crash inside the C core (SIGSEGV, SIGABRT) writes nothing in JSON; the node collector and the restart count show it.
 
 Trace correlation: the handler runs inside the gRPC server span, so its log lines (and the ones of the catalog client call, which is a child client span) carry that span's `trace_id`/`span_id`; an incoming `traceparent` from the frontend continues the same trace (tested in-process with an in-memory exporter). With telemetry off there are no spans and no ids. Metrics stay OTLP-pushed RPC metrics; there is no scrape endpoint on purpose (the Go services serve `/metrics` on 9090, this service delivers RED metrics over OTLP). Resource attributes on every signal: `service.name`, `service.version`, `service.namespace=everly`, `deployment.environment`, `service.instance.id`.
 
@@ -217,6 +223,8 @@ Requirements: Python 3.12 (what the image runs) or 3.13 (`.python-version`), [uv
 | Docs | `mkdocs build --strict` (mkdocs 1.6.1 + mkdocs-techdocs-core 1.7.1, Python 3.12 venv) and the link check `python3 -I tools/check-md-links.py .` from `platform-demo-workflows` (relative links in `README.md` and `docs/`) | run, both passed (12 relative links, 0 broken) |
 | Whole shop | `local/up.sh`, `local/smoke.sh` (the local compose stack of the workspace, not part of this repository) | run with this image: `SMOKE PASSED` three times in a row (87 steps each); the product pages of the first four products show the recommendations section with 4 products |
 
+**Run again on 2026-12-22 for the log changes:** `ruff format --check .` and `ruff check .` passed (ruff 0.15.9); `pytest --cov=src` 161 passed (coverage 76 %: `logsetup.py` 91 %, `server.py` 67 %, `telemetry.py` 53 %); `bandit -r src/ -c pyproject.toml` no issues; `pip-audit -r requirements.txt` no known vulnerabilities; `mkdocs build --strict` and the link check passed (13 relative links, 0 broken); `trivy image --severity CRITICAL,HIGH` on the new image: exit 0 (a local copy of the vulnerability database). With the image, a Loki and an Alloy container (the OTLP logs go to Loki, traces and metrics are only counted) and a fake catalog: the same traffic gave 9 log records in Loki without the setting and 0 with `OTEL_LOGS_EXPORTER=none`, while the traces and metrics still arrived. `local/check-logs.py` on the container (startup, traffic, 45 s without a collector, an uncaught exception in a thread and in the main thread, a taken port): every rule passes; the same scenarios on `main` failed the `json` rule with the exporters' retry lines (12 lines on stderr) and the `E... add_port.cc` line. Not run: a node-level collector, the whole-shop smoke test.
+
 ## Project structure
 
 ```
@@ -224,7 +232,7 @@ Requirements: Python 3.12 (what the image runs) or 3.13 (`.python-version`), [uv
 │   ├── server.py        # gRPC server (10-thread pool), RecommendationService + Health servicers, catalog client stub, random fallback, JSON logs, SIGTERM
 │   ├── ranking.py       # category/rating ranking, 60 s monotonic-clock cache of the catalog category lists
 │   ├── telemetry.py     # telemetry contract, resource attributes, OTel traces/metrics/logs (server + client instrumentation), Pyroscope, bounded shutdown
-│   ├── logsetup.py      # JSON log formatter (shared field set, trace ids), LOG_LEVEL, JSON excepthooks
+│   ├── logsetup.py      # JSON log formatter (shared field set, trace ids, `stack`), LOG_LEVEL, root handler for library lines with a repeat filter, JSON excepthooks
 │   ├── generated/       # protoc output (git: only __init__.py; real stubs are built in Docker)
 │   └── __init__.py
 ├── proto/               # recommendation.proto, health.proto

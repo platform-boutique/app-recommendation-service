@@ -21,12 +21,12 @@ Stateless: scale freely. The category cache (60 s) is per process, so replicas c
 
 | Failure | Behaviour |
 |---|---|
-| `PRODUCT_CATALOG_SERVICE_ADDR` unset | the process exits at start with a `RuntimeError` |
+| `PRODUCT_CATALOG_SERVICE_ADDR` unset | the process exits at start with a `RuntimeError`: one JSON line (`uncaught exception`) with the traceback in `stack`, exit code 1 |
 | Catalog down at start | the service starts (lazy channel); requests fall back to random picks |
 | Catalog call fails or exceeds the deadline (2 s by default) | one `WARNING` ("Ranked recommendations unavailable, falling back to random picks"), the caller gets a normal answer |
 | The fallback fails as well | `INTERNAL` ("Failed to fetch product catalog.") |
 | Unknown product id in the request | skipped, and removed from the result |
-| Collector unreachable | the exporters log retry errors to stderr and the service keeps serving |
+| Collector unreachable | the exporters' retry errors are JSON lines on stdout (warnings, at most one per minute per text) and the service keeps serving |
 
 ## Runbook
 

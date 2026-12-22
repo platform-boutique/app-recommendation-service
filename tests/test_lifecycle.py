@@ -36,6 +36,7 @@ _TELEMETRY_VARS = (
     "OTEL_EXPORTER_OTLP_ENDPOINT",
     "COLLECTOR_SERVICE_ADDR",
     "OTEL_SDK_DISABLED",
+    "OTEL_LOGS_EXPORTER",
     "ENABLE_TRACING",
     "LOG_LEVEL",
     "SERVICE_VERSION",
@@ -98,6 +99,25 @@ PYROSCOPE_CASES = [
 @pytest.mark.parametrize(("env", "expected"), OTLP_CASES)
 def test_otlp_endpoint_matrix(env, expected):
     assert telemetry.otlp_endpoint(env) == expected
+
+
+LOGS_CASES = [
+    # (env, pushed, unsupported value)
+    ({}, True, ""),
+    ({"OTEL_LOGS_EXPORTER": ""}, True, ""),
+    ({"OTEL_LOGS_EXPORTER": "otlp"}, True, ""),
+    ({"OTEL_LOGS_EXPORTER": " OTLP "}, True, ""),
+    ({"OTEL_LOGS_EXPORTER": "none"}, False, ""),
+    ({"OTEL_LOGS_EXPORTER": " None "}, False, ""),
+    ({"OTEL_LOGS_EXPORTER": "console"}, True, "console"),
+    ({"OTEL_LOGS_EXPORTER": "otlp, console"}, True, "otlp, console"),
+]
+
+
+@pytest.mark.parametrize(("env", "pushed", "unsupported"), LOGS_CASES)
+def test_logs_exporter_matrix(env, pushed, unsupported):
+    assert telemetry.logs_pushed(env) is pushed
+    assert telemetry.logs_exporter_unsupported(env) == unsupported
 
 
 @pytest.mark.parametrize(("env", "expected"), PYROSCOPE_CASES)
@@ -298,7 +318,7 @@ def test_malformed_or_empty_endpoint_means_off_not_a_crash(endpoint):
 
 
 def test_uncaught_startup_error_is_one_json_line(app_dir):
-    """A missing required setting is fatal: exit 1 and a JSON line, no traceback."""
+    """A missing required setting is fatal: exit 1 and a JSON line, its traceback a string inside it."""
     proc = subprocess.run(
         [sys.executable, "src/server.py"],
         cwd=app_dir,
@@ -308,11 +328,14 @@ def test_uncaught_startup_error_is_one_json_line(app_dir):
         timeout=120,
     )
     assert proc.returncode == 1
-    assert "Traceback" not in proc.stdout + proc.stderr
-    records = [json.loads(line) for line in proc.stdout.splitlines()]
+    assert proc.stderr == ""
+    records = [json.loads(line) for line in proc.stdout.splitlines()]  # every line is one JSON object
     assert records[-1]["severity"] == "error"
     assert records[-1]["message"] == "uncaught exception"
     assert "PRODUCT_CATALOG_SERVICE_ADDR" in records[-1]["error"]
+    assert "\n" not in records[-1]["error"] and "Traceback" not in records[-1]["error"]
+    assert records[-1]["stack"].startswith("Traceback (most recent call last):\n")
+    assert "RuntimeError: PRODUCT_CATALOG_SERVICE_ADDR" in records[-1]["stack"]
 
 
 def test_exits_0_on_sigterm_with_otlp_and_pyroscope_pointed_at_a_collector_that_never_answers(app_dir):

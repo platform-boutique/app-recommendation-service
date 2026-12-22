@@ -27,6 +27,8 @@ livenessProbe:
 
 **Graceful shutdown:** `SIGTERM` (and `SIGINT`) is handled even as PID 1: the server stops accepting new RPCs, gives in-flight ones up to 2 s (`server.stop(2)`), flushes telemetry when it is on (bounded at 2 s, also when the collector is unreachable) and exits `0`. The worst case (4 s) fits the chart's `terminationGracePeriodSeconds: 5`. Measured: `docker stop` on the idle container returned in 0.29 s with exit code 0; running from source against a stub OTLP receiver, the final traces, metrics and logs batches arrived after `SIGTERM` and the process exited 0 (a test covers the unreachable-collector bound).
 
+**Drain against the longest request:** the drain is 2 s (unchanged). The caller, the frontend, gives a recommendation call 3 s and ignores the answer after that, so a call the drain cuts off was nearly lost anyway; with a catalog that hangs, one call can run much longer (up to 2 s per catalog call, several in a row), and no drain would cover that. The chart's `terminationGracePeriodSeconds: 5` fits (2 s drain + 2 s flush) only while `preStopSleepSeconds` is 0. With the chart default preStop of 5 s the grace period must be at least 5 + 2 + 2 = 9 s: set `terminationGracePeriodSeconds: 15` (preStop + drain + flush + margin, proposal P1-10) before the preStop sleep is switched back on. The helm values are not part of this repository.
+
 **Security context**
 
 ```yaml

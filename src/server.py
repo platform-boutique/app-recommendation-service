@@ -14,14 +14,11 @@ import logsetup
 # Logger
 # ---------------------------------------------------------------------------
 
-logger = logging.getLogger("recommendation-service")
-handler = logsetup.make_handler(
-    os.environ.get("OTEL_SERVICE_NAME", "").strip() or "recommendation-service",
-    os.environ.get("SERVICE_VERSION", "").strip() or "dev",
-)
-logger.addHandler(handler)
-logger.setLevel(logsetup.log_level(os.environ))
-logger.propagate = False
+_service = os.environ.get("OTEL_SERVICE_NAME", "").strip() or "recommendation-service"
+_version = os.environ.get("SERVICE_VERSION", "").strip() or "dev"
+_level = logsetup.log_level(os.environ)
+logger = logsetup.make_service_logger(logsetup.make_handler(_service, _version), _level)
+logsetup.route_library_logs(logsetup.make_handler(_service, _version), _level)
 logsetup.install_excepthooks(logger)
 
 import grpc  # noqa: E402
@@ -105,7 +102,7 @@ class RecommendationServiceServicer(recommendation_pb2_grpc.RecommendationServic
             return recommendation_pb2.ListRecommendationsResponse()
 
         except Exception as err:
-            logger.error("ListRecommendations failed", extra={"error": str(err)})
+            logger.error("ListRecommendations failed", extra={"error": str(err)}, exc_info=True)
             context.set_code(grpc.StatusCode.INTERNAL)
             context.set_details("An unexpected error occurred.")
             end_metrics("13")  # INTERNAL

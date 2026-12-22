@@ -41,9 +41,17 @@ ENV PYTHONUNBUFFERED=1
 ENV SERVICE_VERSION=${SERVICE_VERSION} \
     SERVICE_COMMIT=${SERVICE_COMMIT}
 
+# gRPC's C core writes its own plain text lines to stderr (for example "E1204 ... add_port.cc:83] Failed to add port to
+# server"); the same failures reach the log as Python exceptions in JSON. Must be set before grpc is imported.
+ENV GRPC_VERBOSITY=NONE
+
 # apk upgrade: the base image (python:3.12-alpine, Alpine 3.24.4) ships krb5-libs 1.22.2-r1 with 16 HIGH CVEs fixed in 1.22.3-r0;
 # the Trivy gate fails on fixed HIGH findings, so the runtime stage takes the current Alpine packages.
-RUN apk upgrade --no-cache \
+# The CI build cache (registry) reuses this layer while the instruction text is unchanged, and then keeps old packages: change
+# PACKAGES_AS_OF (a date) whenever the scan reports fixable findings that a clean local build does not show (2026-12-22).
+ARG PACKAGES_AS_OF=2026-12-22
+RUN echo "Alpine packages as of ${PACKAGES_AS_OF}" \
+    && apk upgrade --no-cache \
     && apk add --no-cache libstdc++ \
     && addgroup -S -g 10001 appgroup && adduser -S -u 10001 -G appgroup appuser
 

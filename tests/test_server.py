@@ -10,6 +10,7 @@ Strategy
 - random.SystemRandom().sample is patched where determinism matters.
 """
 
+import json
 import logging
 import sys
 import types
@@ -17,6 +18,8 @@ from unittest.mock import MagicMock, patch
 
 import grpc
 import pytest
+
+import logsetup
 
 # ---------------------------------------------------------------------------
 # Stub heavy imports before server.py is loaded
@@ -315,6 +318,17 @@ class TestListRecommendations_Logging:
         servicer.ListRecommendations(make_request(), mock_grpc_context)
         error_messages = [r.getMessage() for r in rec_logger if r.levelno == logging.ERROR]
         assert len(error_messages) >= 1
+
+    def test_an_unexpected_failure_is_logged_with_its_traceback_inside_the_json_object(
+        self, mock_grpc_context, make_catalog, make_request, rec_logger
+    ):
+        stub = make_catalog()
+        stub.ListProducts.side_effect = RuntimeError("boom")
+        _make_servicer(stub).ListRecommendations(make_request(), mock_grpc_context)
+        [record] = [r for r in rec_logger if r.getMessage() == "ListRecommendations failed"]
+        line = json.loads(logsetup.JsonFormatter("recommendation-service", "t").format(record))
+        assert line["error"] == "boom" and line["stack"].startswith("Traceback (most recent call last):\n")
+        assert "RuntimeError: boom" in line["stack"]
 
 
 # ---------------------------------------------------------------------------

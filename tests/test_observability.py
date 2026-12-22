@@ -43,7 +43,9 @@ def logs():
     logger.handlers = [logsetup.make_handler("recommendation-service", "1.2.3", stream)]
     logger.setLevel(logging.DEBUG)
     logger.propagate = False
-    yield SimpleNamespace(logger=logger, lines=lambda: [json.loads(x) for x in stream.getvalue().splitlines()])
+    yield SimpleNamespace(
+        logger=logger, stream=stream, lines=lambda: [json.loads(x) for x in stream.getvalue().splitlines()]
+    )
     logger.handlers = []
 
 
@@ -82,7 +84,7 @@ def test_severity_is_lowercase_and_one_of_four(logs, level, severity):
     assert rec["severity"] == severity and RFC3339_MS.match(rec["timestamp"])
 
 
-def test_error_field_from_extra_and_from_exception(logs):
+def test_error_and_stack_fields_from_extra_and_from_exception(logs):
     logs.logger.error("failed", extra={"error": "boom"})
     try:
         raise ValueError("bad value")
@@ -91,7 +93,23 @@ def test_error_field_from_extra_and_from_exception(logs):
     first, second = logs.lines()
     assert first["error"] == "boom"
     assert second["error"] == "ValueError: bad value"
-    assert "Traceback" not in json.dumps(second)
+    assert "stack" not in first  # an expected failure given as text has none
+    assert second["stack"].startswith("Traceback (most recent call last):\n")
+    assert 'raise ValueError("bad value")' in second["stack"] and second["stack"].endswith("ValueError: bad value\n")
+
+
+def test_a_long_traceback_keeps_its_end_and_stays_below_the_line_limit_of_the_runtime(logs):
+    try:
+        raise ValueError("x" * 20000 + " the end")
+    except ValueError:
+        logs.logger.error("failed", exc_info=True, extra={"error": "short"})
+    line = logs.stream.getvalue().strip()
+    assert len(line.encode()) < 16000 and json.loads(line)["stack"].rstrip().endswith("the end")
+
+
+def test_stack_info_becomes_the_stack_field(logs):
+    logs.logger.warning("where am I", stack_info=True)
+    assert "test_stack_info_becomes_the_stack_field" in logs.lines()[0]["stack"]
 
 
 def test_fields_extra_is_merged_and_quotes_stay_valid_json(logs):

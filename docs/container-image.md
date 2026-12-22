@@ -9,6 +9,7 @@ Multi-stage [`Dockerfile`](https://github.com/platform-boutique/app-recommendati
 
 - **Entrypoint:** `python src/server.py` (working dir `/app`).
 - **User:** numeric `USER 10001:10001` (`appuser`/`appgroup`, created with these fixed ids; `id` in the container prints `uid=10001(appuser) gid=10001(appgroup)`). Build args `SERVICE_VERSION` (default `dev`) and `SERVICE_COMMIT` (default `unknown`) set the OCI labels `version`/`revision` (plus `source`, `licenses=Apache-2.0`) and the ENV of the same names.
+- **Environment:** `GRPC_VERBOSITY=NONE` keeps gRPC's C core text lines off stderr (see `observability.md`); `PYTHONUNBUFFERED=1`; `SERVICE_VERSION` and `SERVICE_COMMIT` from the build args.
 - **EXPOSE:** `8080` only.
 - **Docker `HEALTHCHECK`:** exec form (no shell): Python `grpc.channel_ready_future` against `localhost:$PORT`, 8080 when `PORT` is unset or empty.
 - **Image size:** 179 MB uncompressed (`docker images`, local build on 2026-11-22; the earlier ~41 MB figure was not re-measured and is probably the compressed registry size).
